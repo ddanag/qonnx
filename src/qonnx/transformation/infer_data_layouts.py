@@ -40,7 +40,7 @@ def _dims_to_layout(model, node, ndims):
         return DataLayout.NC
     else:
         if is_custom_op(node.domain):
-            if node.op_type == "MultiThreshold" or node.op_type == "QuantAvgPool2d":
+            if node.op_type == "MultiThreshold" or node.op_type == "QuantAvgPool2d" or node.op_type == "QuantAvgPool3d":
                 mt_inst = registry.getCustomOp(node)
                 layout = mt_inst.get_nodeattr("data_layout")
                 if layout == "NDHWC" and ndims == 5:

@@ -42,8 +42,8 @@ class QuantAvgPool3d(CustomOp):
 
     def get_nodeattr_types(self):
         return {
-            "stride": ("i", True, 1),
-            "kernel": ("i", True, 1),
+            "stride": ("ints", True, [1, 1, 1]),
+            "kernel": ("ints", True, [1, 1, 1]),
             "ibits": ("i", True, 1),
             "obits": ("i", True, 1),
             # determines if values are signed (set to "1") or unsigned ("0")
@@ -61,8 +61,8 @@ class QuantAvgPool3d(CustomOp):
                 "AveragePool",
                 inputs=[node.input[0]],
                 outputs=[node.output[0]],
-                kernel_shape=[k, k, k],
-                strides=[s, s, s],
+                kernel_shape=k,
+                strides=s,
             )
         else:
             raise Exception(

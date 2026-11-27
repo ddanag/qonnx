@@ -346,7 +346,7 @@ def getCustomOp(node: NodeProto, onnx_opset_version: int | None = None) -> Custo
         else:
             # Cache miss: discover THIS op only (lazy, uses __all__ for speed)
             cached_versions = _discover_custom_op_versions(domain, op_type)
-
+            
             if not cached_versions:
                 module_path = resolve_domain(domain)
                 raise KeyError(
