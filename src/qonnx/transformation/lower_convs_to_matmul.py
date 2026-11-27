@@ -386,6 +386,8 @@ class Lower3DConvsToMatMul(Transformation):
                 graph.value_info.append(im2col_out)
                 im2col_out = im2col_out.name
                 model.set_tensor_datatype(im2col_out, cnv_input_datatype)
+                is_3d = True
+                
                 im2col_node = helper.make_node(
                     "Im2Col",
                     [inp_trans_out],
@@ -397,6 +399,7 @@ class Lower3DConvsToMatMul(Transformation):
                     input_shape="(1,{},{},{},{})".format(ifm_dim_d, ifm_dim_h, ifm_dim_w, ifm_ch),
                     depthwise=dw,
                     dilations=dilation,
+                    is3D=is_3d,
                 )
                 nodes_to_insert.append(im2col_node)
             

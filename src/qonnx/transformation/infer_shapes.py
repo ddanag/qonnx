@@ -87,7 +87,10 @@ class InferShapes(Transformation):
         # hide your riches!
         hidden_ops = _hide_finn_ops(model)
         # call regular ONNX shape inference
-        model = ModelWrapper(si.infer_shapes(model.model))
+        nodes = list(model.model.graph.node)
+        
+        model = ModelWrapper(si.infer_shapes(model.model, strict_mode=False))
+        
         # bring back hidden ops
         _restore_finn_ops(model, hidden_ops)
         return (model, False)

@@ -44,10 +44,8 @@ def compute_conv_output_dim(ifm_dim, k, stride, total_pad=0, dilation=1):
     total_pad gives the total amount of padding along the entire axis
     (both sides included).
     """
-
     out_dim = int(((ifm_dim + total_pad - dilation * (k - 1) - 1) / stride) + 1)
     return out_dim
-
 
 def get_im2col_indices_nchw(
     x_shape,
@@ -79,6 +77,48 @@ def get_im2col_indices_nchw(
 
     return (k, i, j)
 
+def get_im2col_indices_ncdhw(
+    x_shape,
+    field_depth,
+    field_height,
+    field_width,
+    padding=0,
+    stride_d=1,
+    stride_h=1,
+    stride_w=1,
+    dilation_d=1,
+    dilation_h=1,
+    dilation_w=1,
+):
+    """Returns im2col indices."""
+    # First figure out what the size of the output should be
+    n, c, d, h, w = x_shape
+    pad_d = padding[0] + padding[3]
+    pad_h = padding[1] + padding[4]
+    pad_w = padding[2] + padding[5]
+    out_depth = compute_conv_output_dim(d, field_depth, stride_d, pad_d, dilation_d)
+    out_height = compute_conv_output_dim(h, field_height, stride_h, pad_h, dilation_h)
+    out_width = compute_conv_output_dim(w, field_width, stride_w, pad_w, dilation_w)
+
+    #TODO verify
+    d0 = dilation_d * np.repeat(np.arange(field_depth), field_height * field_width)
+    d0 = np.tile(d0, c)
+    d1 = stride_d * np.repeat(np.arange(out_depth), out_height * out_width)
+    
+    i0 = dilation_h * np.repeat(np.arange(field_height), field_width * field_depth)
+    i0 = np.tile(i0, c)
+    i1 = stride_h * np.repeat(np.arange(out_height), out_width * out_depth)
+    
+    j0 = dilation_w * np.tile(np.arange(field_width), field_depth * field_height * c)
+    j1 = stride_w * np.tile(np.arange(out_width), out_height * out_depth)
+    
+    d = d0.reshape(-1, 1) + d1.reshape(1, -1)
+    i = i0.reshape(-1, 1) + i1.reshape(1, -1)
+    j = j0.reshape(-1, 1) + j1.reshape(1, -1)
+
+    k = np.repeat(np.arange(c), field_depth * field_height * field_width).reshape(-1, 1)
+
+    return (k, d, i, j)
 
 def im2col_indices_nchw(
     x,
@@ -122,6 +162,54 @@ def im2col_indices_nchw(
     cols = cols.transpose(1, 2, 0).reshape(field_height * field_width * C, -1)
     return cols
 
+def im2col_indices_ncdhw(
+    x,
+    ifm_d,
+    ifm_h,
+    ifm_w,
+    field_depth,
+    field_height,
+    field_width,
+    padding=[0, 0, 0, 0, 0, 0],
+    stride_d=1,
+    stride_h=1,
+    stride_w=1,
+    pad_val=0,
+    dilation_d=1,
+    dilation_h=1,
+    dilation_w=1,
+):
+    """Performs im2col on image (2D tensor, possibly with 1-length dummy dimensions) x with
+    given field height and width, as well as values for padding and stride size.
+    Returns result of im2col."""
+    # Zero-pad the input
+    p = padding
+    # x is (N C D H W) so pad (0, 0) for N, (0, 0) for C and so on
+    x_padded = np.pad(
+        x,
+        ((0, 0), (0, 0), (p[0], p[3]), (p[1], p[4]), (p[2], p[5])),
+        mode="constant",
+        constant_values=pad_val,
+    )
+#TODO
+    k, d, i, j = get_im2col_indices_ncdhw(
+        x.shape,
+        field_depth,
+        field_height,
+        field_width,
+        padding,
+        stride_d,
+        stride_h,
+        stride_w,
+        dilation_d,
+        dilation_h,
+        dilation_w,
+    )
+
+    cols = x_padded[:, k, d, i, j]
+    C = x.shape[1]
+    cols = cols.transpose(1, 2, 0).reshape(field_depth * field_height * field_width * C, -1) #TODO check transpose
+    return cols
 
 # ONNX i/o tensor shape assumptions for Im2Col:
 # input 0 is the input vector, shape (1, ih, iw, ifm)
@@ -157,108 +245,216 @@ class Im2Col(CustomOp):
             "depthwise": ("i", False, 0, {0, 1}),
             # dilation factor applied to the conv kernel
             "dilations": ("ints", False, [1, 1]),
+            "is3D": ("i", False, 0),
         }
 
     def make_shape_compatible_op(self, model):
-        k_h, k_w = self.get_nodeattr("kernel_size")  # Assumption: Height x Width
-        stride_h, stride_w = self.get_nodeattr("stride")
-        ishape = self.get_nodeattr("input_shape")
-        dilation_h, dilation_w = self.get_nodeattr("dilations")
-        pad = self.get_nodeattr("pad_amount")  # padding: [H_begin, W_begin, H_end, W_end]
-        pad_h = pad[0] + pad[2]
-        pad_w = pad[1] + pad[3]
+    
+        if (self.get_nodeattr("is3D")):
+            k_d, k_h, k_w = self.get_nodeattr("kernel_size")  # Assumption: Height x Width
+            stride_d, stride_h, stride_w = self.get_nodeattr("stride")
+            ishape = self.get_nodeattr("input_shape")
+            dilation_d, dilation_h, dilation_w = self.get_nodeattr("dilations")
+            pad = self.get_nodeattr("pad_amount")  # padding: [H_begin, W_begin, H_end, W_end]
+            pad_d = pad[0] + pad[3]
+            pad_h = pad[1] + pad[4]
+            pad_w = pad[2] + pad[5]
 
-        # convert string into list of integers
-        ishape = ishape.strip("(")
-        ishape = ishape.strip(")")
-        ishape = ishape.split(",")
-        for i in range(0, len(ishape)):
-            ishape[i] = int(ishape[i])
+            # convert string into list of integers
+            ishape = ishape.strip("(")
+            ishape = ishape.strip(")")
+            ishape = ishape.split(",")
+            for i in range(0, len(ishape)):
+                ishape[i] = int(ishape[i])
+            
+            # extract all necessary information and determine output dimensions
+            ifm_ch = ishape[-1]
+            assert len(ishape) == 5, "Unexpected input shape for Im2Col"
+            # NDHWC (QONNX always converts to NDHWC during conv lowering)
+            ifm_dim_d = ishape[1]
+            ifm_dim_h = ishape[2]
+            ifm_dim_w = ishape[3]
 
-        # extract all necessary information and determine output dimensions
-        ifm_ch = ishape[-1]
-        assert len(ishape) == 4, "Unexpected input shape for Im2Col"
-        # NHWC (QONNX always converts to NHWC during conv lowering)
-        ifm_dim_h = ishape[1]
-        ifm_dim_w = ishape[2]
+            ofm_dim_d = compute_conv_output_dim(ifm_dim_d, k_d, stride_d, pad_d, dilation_d)
+            ofm_dim_h = compute_conv_output_dim(ifm_dim_h, k_h, stride_h, pad_h, dilation_h)
+            ofm_dim_w = compute_conv_output_dim(ifm_dim_w, k_w, stride_w, pad_w, dilation_w)
 
-        ofm_dim_h = compute_conv_output_dim(ifm_dim_h, k_h, stride_h, pad_h, dilation_h)
-        ofm_dim_w = compute_conv_output_dim(ifm_dim_w, k_w, stride_w, pad_w, dilation_w)
+            return super().make_const_shape_op([1, ofm_dim_d, ofm_dim_h, ofm_dim_w, k_d * k_h * k_w * ifm_ch])
+        else:
+            k_h, k_w = self.get_nodeattr("kernel_size")  # Assumption: Height x Width
+            stride_h, stride_w = self.get_nodeattr("stride")
+            ishape = self.get_nodeattr("input_shape")
+            dilation_h, dilation_w = self.get_nodeattr("dilations")
+            pad = self.get_nodeattr("pad_amount")  # padding: [H_begin, W_begin, H_end, W_end]
+            pad_h = pad[0] + pad[2]
+            pad_w = pad[1] + pad[3]
 
-        return super().make_const_shape_op([1, ofm_dim_h, ofm_dim_w, k_h * k_w * ifm_ch])
+            # convert string into list of integers
+            ishape = ishape.strip("(")
+            ishape = ishape.strip(")")
+            ishape = ishape.split(",")
+            for i in range(0, len(ishape)):
+                ishape[i] = int(ishape[i])
+
+            # extract all necessary information and determine output dimensions
+            ifm_ch = ishape[-1]
+            assert len(ishape) == 4, "Unexpected input shape for Im2Col"
+            # NHWC (QONNX always converts to NHWC during conv lowering)
+            ifm_dim_h = ishape[1]
+            ifm_dim_w = ishape[2]
+
+            ofm_dim_h = compute_conv_output_dim(ifm_dim_h, k_h, stride_h, pad_h, dilation_h)
+            ofm_dim_w = compute_conv_output_dim(ifm_dim_w, k_w, stride_w, pad_w, dilation_w)
+
+            return super().make_const_shape_op([1, ofm_dim_h, ofm_dim_w, k_h * k_w * ifm_ch])
 
     def infer_node_datatype(self, model):
         node = self.onnx_node
         # data type stays the same
         dtype = model.get_tensor_datatype(node.input[0])
         model.set_tensor_datatype(node.output[0], dtype)
-
+        
     def execute_node(self, context, graph):
-        node = self.onnx_node
-        k_h, k_w = self.get_nodeattr("kernel_size")  # Assumption: Height x Width
-        stride_h, stride_w = self.get_nodeattr("stride")
-        pad = self.get_nodeattr("pad_amount")
-        pad_h = pad[0] + pad[2]
-        pad_w = pad[1] + pad[3]
-        pad_val = self.get_nodeattr("pad_value")
-        dilation_h, dilation_w = self.get_nodeattr("dilations")
+        DD
+        if (self.get_nodeattr("is3D")):
+            node = self.onnx_node
+            k_d, k_h, k_w = self.get_nodeattr("kernel_size")  # Assumption: Height x Width
+            stride_d, stride_h, stride_w = self.get_nodeattr("stride")
+            pad = self.get_nodeattr("pad_amount")
+            pad_d = pad[0] + pad[3]
+            pad_h = pad[1] + pad[4]
+            pad_w = pad[2] + pad[5]
+            pad_val = self.get_nodeattr("pad_value")
+            dilation_d, dilation_h, dilation_w = self.get_nodeattr("dilations")
 
-        iname = node.input[0]
-        x = context[iname]
-        qnt_annotations = graph.quantization_annotation
-        ret = util.get_by_name(qnt_annotations, iname, "tensor_name")
-        ret = util.get_by_name(ret.quant_parameter_tensor_names, "finn_datatype", "key")
-        idt = DataType[ret.value]
-        if pad != [0, 0, 0, 0]:
-            assert idt.allowed(pad_val), "Im2Col dtype must allow pad_val"
-        # check that input is NHWC
-        assert x.ndim == 4, "Unexpected number of input dims for Im2Col"
-        n, h, w, c = x.shape
+            iname = node.input[0]
+            x = context[iname]
+            qnt_annotations = graph.quantization_annotation
+            ret = util.get_by_name(qnt_annotations, iname, "tensor_name")
+            ret = util.get_by_name(ret.quant_parameter_tensor_names, "finn_datatype", "key")
+            idt = DataType[ret.value]
+            if pad != [0, 0, 0, 0, 0, 0]:
+                assert idt.allowed(pad_val), "Im2Col dtype must allow pad_val"
+            # check that input is NHWC
+            assert x.ndim == 5, "Unexpected number of input dims for Im2Col"
+            n, d, h, w, c = x.shape
 
-        # check that kernel tensor also respects any existing dummy dimensions
-        if h == 1:
-            kernel_1d = k_h == 1
-            pad_1d = pad_h == 0
-            assert (
-                kernel_1d and pad_1d
-            ), "Unexpected kernel shape and padding for input image\
-             of dimensions (N, 1, W, C)"
-        if w == 1:
-            kernel_1d = k_w == 1
-            pad_1d = pad_w == 0
-            assert (
-                kernel_1d and pad_1d
-            ), "Unexpected kernel shape and padding for input image\
-             of dimensions (N, H, 1, C)"
+            #TODO: adapt this for 3D depthwise convolution
+            # check that kernel tensor also respects any existing dummy dimensions
+            if h == 1:
+                kernel_1d = k_h == 1
+                pad_1d = pad_h == 0
+                assert (
+                    kernel_1d and pad_1d
+                ), "Unexpected kernel shape and padding for input image\
+                 of dimensions (N, 1, W, C)"
+            if w == 1:
+                kernel_1d = k_w == 1
+                pad_1d = pad_w == 0
+                assert (
+                    kernel_1d and pad_1d
+                ), "Unexpected kernel shape and padding for input image\
+                 of dimensions (N, H, 1, C)"
+                 
+            out_dim_d = compute_conv_output_dim(d, k_d, stride_d, pad_d, dilation_d)
+            out_dim_h = compute_conv_output_dim(h, k_h, stride_h, pad_h, dilation_h)
+            out_dim_w = compute_conv_output_dim(w, k_w, stride_w, pad_w, dilation_w)
+            # internally convert input to NCDHW
+            x = x.transpose(0, 4, 1, 2, 3)
+            # call NCDHW im2col implementation
+            ret = im2col_indices_ncdhw(
+                x,
+                d,
+                h,
+                w,
+                k_d,
+                k_h,
+                k_w,
+                pad,
+                stride_d,
+                stride_h,
+                stride_w,
+                pad_val=pad_val,
+                dilation_d=dilation_d,
+                dilation_h=dilation_h,
+                dilation_w=dilation_w,
+            )
+            # result shape is (k_D*k_H*k_W*N, out_dim_D*out_dim_H*out_dim_W), convert to NCDHW #TODO this needs to be verified
+            ret = ret.reshape(n, c, k_d, k_h, k_w, out_dim_d, out_dim_h, out_dim_w)
+            # (N=0,C=1,kd=2,kh=3,kw=4,D=5,H=6,W=7) -> (N=0,D=5,H=6,W=7,kd=2,kh=3,kw=4,C=1)
+            ret = ret.transpose(0, 5, 6, 7, 2, 3, 4, 1)
+            ret = ret.reshape(n, out_dim_d, out_dim_h, out_dim_w, k_d*k_h * k_w * c)
 
-        out_dim_h = compute_conv_output_dim(h, k_h, stride_h, pad_h, dilation_h)
-        out_dim_w = compute_conv_output_dim(w, k_w, stride_w, pad_w, dilation_w)
-        # internally convert input to NCHW
-        x = x.transpose(0, 3, 1, 2)
-        # call NCHW im2col implementation
-        ret = im2col_indices_nchw(
-            x,
-            h,
-            w,
-            k_h,
-            k_w,
-            pad,
-            stride_h,
-            stride_w,
-            pad_val=pad_val,
-            dilation_h=dilation_h,
-            dilation_w=dilation_w,
-        )
-        # result shape is (k_H*k_W*N, out_dim_H*out_dim_W), convert to NCHW
-        ret = ret.reshape(n, c, k_h, k_w, out_dim_h, out_dim_w)
-        # (N=0,C=1,kh=2,kw=3,H=4,W=5) -> (N=0,H=4,W=5,kh=2,kw=3,C=1)
-        ret = ret.transpose(0, 4, 5, 2, 3, 1)
-        ret = ret.reshape(n, out_dim_h, out_dim_w, k_h * k_w * c)
+            # ret = ret.reshape(N, k * k * C, out_dim, out_dim)
+            # convert output back to NDHWC
+            # ret = ret.transpose(0, 2, 3, 4, 1)
+            context[node.output[0]] = ret
+        else:
+            node = self.onnx_node
+            k_h, k_w = self.get_nodeattr("kernel_size")  # Assumption: Height x Width
+            stride_h, stride_w = self.get_nodeattr("stride")
+            pad = self.get_nodeattr("pad_amount")
+            pad_h = pad[0] + pad[2]
+            pad_w = pad[1] + pad[3]
+            pad_val = self.get_nodeattr("pad_value")
+            dilation_h, dilation_w = self.get_nodeattr("dilations")
 
-        # ret = ret.reshape(N, k * k * C, out_dim, out_dim)
-        # convert output back to NHWC
-        # ret = ret.transpose(0, 2, 3, 1)
-        context[node.output[0]] = ret
+            iname = node.input[0]
+            x = context[iname]
+            qnt_annotations = graph.quantization_annotation
+            ret = util.get_by_name(qnt_annotations, iname, "tensor_name")
+            ret = util.get_by_name(ret.quant_parameter_tensor_names, "finn_datatype", "key")
+            idt = DataType[ret.value]
+            if pad != [0, 0, 0, 0]:
+                assert idt.allowed(pad_val), "Im2Col dtype must allow pad_val"
+            # check that input is NHWC
+            assert x.ndim == 4, "Unexpected number of input dims for Im2Col"
+            n, h, w, c = x.shape
+
+            # check that kernel tensor also respects any existing dummy dimensions
+            if h == 1:
+                kernel_1d = k_h == 1
+                pad_1d = pad_h == 0
+                assert (
+                    kernel_1d and pad_1d
+                ), "Unexpected kernel shape and padding for input image\
+                 of dimensions (N, 1, W, C)"
+            if w == 1:
+                kernel_1d = k_w == 1
+                pad_1d = pad_w == 0
+                assert (
+                    kernel_1d and pad_1d
+                ), "Unexpected kernel shape and padding for input image\
+                 of dimensions (N, H, 1, C)"
+
+            out_dim_h = compute_conv_output_dim(h, k_h, stride_h, pad_h, dilation_h)
+            out_dim_w = compute_conv_output_dim(w, k_w, stride_w, pad_w, dilation_w)
+            # internally convert input to NCHW
+            x = x.transpose(0, 3, 1, 2)
+            # call NCHW im2col implementation
+            ret = im2col_indices_nchw(
+                x,
+                h,
+                w,
+                k_h,
+                k_w,
+                pad,
+                stride_h,
+                stride_w,
+                pad_val=pad_val,
+                dilation_h=dilation_h,
+                dilation_w=dilation_w,
+            )
+            # result shape is (k_H*k_W*N, out_dim_H*out_dim_W), convert to NCHW
+            ret = ret.reshape(n, c, k_h, k_w, out_dim_h, out_dim_w)
+            # (N=0,C=1,kh=2,kw=3,H=4,W=5) -> (N=0,H=4,W=5,kh=2,kw=3,C=1)
+            ret = ret.transpose(0, 4, 5, 2, 3, 1)
+            ret = ret.reshape(n, out_dim_h, out_dim_w, k_h * k_w * c)
+
+            # ret = ret.reshape(N, k * k * C, out_dim, out_dim)
+            # convert output back to NHWC
+            # ret = ret.transpose(0, 2, 3, 1)
+            context[node.output[0]] = ret
 
     def verify_node(self):
         node = self.onnx_node

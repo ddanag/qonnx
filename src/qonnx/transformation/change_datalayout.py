@@ -104,3 +104,75 @@ class ChangeDataLayoutQuantAvgPool2d(Transformation):
                 model.set_tensor_shape(quantavg_out, (batchsize, odim, odim, channels))
         model = model.transform(InferShapes())
         return (model, graph_modified)
+        
+class ChangeDataLayoutQuantAvgPool3d(Transformation):
+    """Replace QuantAvgPool3d with datalayout (N,C,D,H,W) with Transpose nodes
+    and QuantAvgPool3dNHWC with datalayout (N,D,H,W,C)"""
+
+    def apply(self, model):
+        graph = model.graph
+        node_ind = 0
+        graph_modified = False
+        for n in graph.node:
+            node_ind += 1
+            if n.op_type == "QuantAvgPool3d" and (
+                get_by_name(n.attribute, "data_layout") is None
+                or get_by_name(n.attribute, "data_layout").s.decode("UTF-8") == "NCDHW"
+            ):
+                graph_modified = True
+                node_input = n.input[0]
+                node_output = n.output[0]
+                s = get_by_name(n.attribute, "stride").i
+                k = get_by_name(n.attribute, "kernel").i
+                ibits = get_by_name(n.attribute, "ibits").i
+                obits = get_by_name(n.attribute, "obits").i
+                signed = get_by_name(n.attribute, "signed").i
+                batchsize = model.get_tensor_shape(n.input[0])[0]  # assume NCDHW
+                channels = model.get_tensor_shape(n.input[0])[1]  # assume NCDHW
+                idim = model.get_tensor_shape(n.input[0])[-1]  # assume NCDHW
+                odim = model.get_tensor_shape(n.output[0])[-1]  # assume NCDHW
+
+                # create new nodes
+                # NCDHW -> NDHWC
+                # create new intermediate values
+                inp_trans_out = helper.make_tensor_value_info(
+                    model.make_new_valueinfo_name(),
+                    TensorProto.FLOAT,
+                    (batchsize, idim, idim, idim, channels),  # NDHWC
+                )
+                graph.value_info.append(inp_trans_out)
+                inp_trans_out = inp_trans_out.name
+                quantavg_out = helper.make_tensor_value_info(
+                    model.make_new_valueinfo_name(),
+                    TensorProto.FLOAT,
+                    (batchsize, odim, odim, odim, channels),
+                )
+                graph.value_info.append(quantavg_out)
+                quantavg_out = quantavg_out.name
+                inp_trans_node = helper.make_node("Transpose", [node_input], [inp_trans_out], perm=[0, 2, 3, 4, 1])
+                quantavg_node = helper.make_node(
+                    "QuantAvgPool3d",
+                    [inp_trans_out],
+                    [quantavg_out],
+                    domain="qonnx.custom_op.general",
+                    stride=s,
+                    kernel=k,
+                    ibits=ibits,
+                    obits=obits,
+                    signed=signed,
+                    data_layout="NDHWC",
+                )
+                # NDHWC -> NCDHW
+                out_trans_node = helper.make_node("Transpose", [quantavg_out], [node_output], perm=[0, 4, 1, 2, 3])
+                # insert nodes
+                graph.node.insert(node_ind, inp_trans_node)
+                graph.node.insert(node_ind + 1, quantavg_node)
+                graph.node.insert(node_ind + 2, out_trans_node)
+                # remove old nodes
+                graph.node.remove(n)
+
+                # set shapes
+                model.set_tensor_shape(inp_trans_out, (batchsize, idim, idim, idim, channels))
+                model.set_tensor_shape(quantavg_out, (batchsize, odim, odim, odim, channels))
+        model = model.transform(InferShapes())
+        return (model, graph_modified)
